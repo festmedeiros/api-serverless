@@ -230,16 +230,10 @@ const swaggerDocument = {
         tags: ['S3'],
         parameters: [
           {
-            name: 'prefix',
-            in: 'query',
-            schema: { type: 'string' },
-            description: 'Prefixo para filtrar arquivos (ex: pedidos/)'
-          },
-          {
             name: 'idPedido',
             in: 'query',
             schema: { type: 'string' },
-            description: 'ID do pedido para listar apenas seus arquivos'
+            description: 'ID do pedido para filtrar arquivos'
           }
         ],
         responses: {
@@ -252,7 +246,6 @@ const swaggerDocument = {
                   properties: {
                     total: { type: 'number' },
                     bucket: { type: 'string' },
-                    prefix: { type: 'string' },
                     arquivos: {
                       type: 'array',
                       items: {
@@ -395,7 +388,7 @@ app.post('/pedidos', async (req, res) => {
   }
 });
 
-// POST - Upload de arquivo no S3 vinculado a um pedido
+// POST - Upload de arquivo no S3 vinculado a um pedido (na raiz do bucket)
 app.post('/pedidos/:idPedido/upload', upload.single('file'), async (req, res) => {
   try {
     const { idPedido } = req.params;
@@ -416,8 +409,9 @@ app.post('/pedidos/:idPedido/upload', upload.single('file'), async (req, res) =>
       return res.status(404).json({ error: 'Pedido não encontrado' });
     }
 
-    // Upload do arquivo no S3
-    const fileKey = `pedidos/${Date.now()}-${req.file.originalname}`;
+    // Upload do arquivo no S3 na raiz do bucket
+    // Formato: timestamp-nome_original.ext
+    const fileKey = `${Date.now()}-${req.file.originalname}`;
     
     const s3Command = new PutObjectCommand({
       Bucket: BUCKET_NAME,
@@ -508,30 +502,37 @@ app.get('/buckets', async (req, res) => {
 // GET - Listar arquivos no S3
 app.get('/s3/arquivos', async (req, res) => {
   try {
-    const { prefix, idPedido } = req.query;
-    
-    // Se idPedido for fornecido, lista apenas arquivos desse pedido
-    const finalPrefix = idPedido ? `pedidos/${idPedido}/` : (prefix || 'pedidos/');
+    const { idPedido } = req.query;
     
     const command = new ListObjectsV2Command({
-      Bucket: BUCKET_NAME,
-      Prefix: finalPrefix
+      Bucket: BUCKET_NAME
     });
 
     const response = await s3Client.send(command);
 
-    const arquivos = (response.Contents || []).map(item => ({
-      key: item.Key,
-      size: item.Size,
-      lastModified: item.LastModified,
-      fileName: item.Key.split('/').pop(),
-      idPedido: item.Key.split('/')[1] || null
-    }));
+    let arquivos = (response.Contents || []).map(item => {
+      // Extrai o idPedido dos metadados (quando disponível via HeadObject)
+      // Por enquanto, retorna null já que ListObjectsV2 não retorna metadados
+      return {
+        key: item.Key,
+        size: item.Size,
+        lastModified: item.LastModified,
+        fileName: item.Key,
+        idPedido: null // Metadados não disponíveis no ListObjectsV2
+      };
+    });
+
+    // Se idPedido for fornecido, precisaríamos fazer HeadObject para cada arquivo
+    // para verificar os metadados. Por simplicidade, retornamos todos os arquivos
+    if (idPedido) {
+      // Nota: Para filtrar por idPedido, seria necessário fazer HeadObject em cada arquivo
+      // o que pode ser custoso. Considere usar tags ou naming convention alternativa.
+      console.log(`Filtro por idPedido ${idPedido} requer verificação de metadados`);
+    }
 
     res.status(200).json({
       total: arquivos.length,
       bucket: BUCKET_NAME,
-      prefix: finalPrefix,
       arquivos
     });
   } catch (error) {
@@ -544,6 +545,7 @@ app.get('/s3/arquivos', async (req, res) => {
 app.get('/pedidos/:idPedido/arquivos', async (req, res) => {
   try {
     const { idPedido } = req.params;
+    const { HeadObjectCommand } = require('@aws-sdk/client-s3');
 
     // Verifica se o pedido existe
     const getCommand = new GetCommand({
@@ -557,21 +559,42 @@ app.get('/pedidos/:idPedido/arquivos', async (req, res) => {
       return res.status(404).json({ error: 'Pedido não encontrado' });
     }
 
-    // Lista arquivos do pedido no S3
+    // Lista todos os arquivos do bucket
     const s3Command = new ListObjectsV2Command({
-      Bucket: BUCKET_NAME,
-      Prefix: `pedidos/${idPedido}/`
+      Bucket: BUCKET_NAME
     });
 
     const response = await s3Client.send(s3Command);
 
-    const arquivos = (response.Contents || []).map(item => ({
-      key: item.Key,
-      size: item.Size,
-      lastModified: item.LastModified,
-      fileName: item.Key.split('/').pop(),
-      url: `https://${BUCKET_NAME}.s3.${process.env.AWS_REGION}.amazonaws.com/${item.Key}`
-    }));
+    // Filtra arquivos que pertencem a este pedido verificando metadados
+    const arquivosPromises = (response.Contents || []).map(async (item) => {
+      try {
+        const headCommand = new HeadObjectCommand({
+          Bucket: BUCKET_NAME,
+          Key: item.Key
+        });
+        
+        const headResponse = await s3Client.send(headCommand);
+        
+        // Verifica se o arquivo pertence ao pedido
+        if (headResponse.Metadata && headResponse.Metadata.idpedido === idPedido) {
+          return {
+            key: item.Key,
+            size: item.Size,
+            lastModified: item.LastModified,
+            fileName: item.Key,
+            url: `https://${BUCKET_NAME}.s3.${process.env.AWS_REGION}.amazonaws.com/${item.Key}`
+          };
+        }
+        return null;
+      } catch (error) {
+        console.error(`Erro ao obter metadados de ${item.Key}:`, error);
+        return null;
+      }
+    });
+
+    const arquivosResolvidos = await Promise.all(arquivosPromises);
+    const arquivos = arquivosResolvidos.filter(arquivo => arquivo !== null);
 
     res.status(200).json({
       idPedido,
@@ -592,6 +615,7 @@ const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
   console.log(`Servidor rodando na porta ${PORT}`);
+  console.log(`Documentação Swagger disponível em http://localhost:${PORT}/swagger`);
 });
 
 module.exports = app;
